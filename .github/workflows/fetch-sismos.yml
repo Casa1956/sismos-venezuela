@@ -19,4 +19,76 @@ jobs:
         run: |
           set -u
           # FUNVISIS sigue en http://www.funvisis.gob.ve/maravilla.json (solo HTTP).
-          # El proxy api.allorigins.win que se usaba antes está caído
+          # El proxy api.allorigins.win que se usaba antes está caído; ahora se prueba
+          # la fuente oficial directa y una réplica con el mismo formato GeoJSON.
+          for URL in "http://www.funvisis.gob.ve/maravilla.json" "https://sismosve.rafnixg.dev/api/sismos"; do
+            echo "Intentando: $URL"
+            if curl -fsSL --max-time 25 -H "User-Agent: Mozilla/5.0" "$URL" -o funvisis_raw.json 2>/dev/null; then
+              if python3 - "$URL" <<'PY'
+          import json, sys
+          try:
+              d = json.load(open('funvisis_raw.json'))
+              feats = d.get('features') or []
+              if feats:
+                  with open('sismosve.json', 'w', encoding='utf-8') as f:
+                      json.dump(d, f, ensure_ascii=False)
+                  print(f"OK: {len(feats)} sismos desde {sys.argv[1]}")
+                  sys.exit(0)
+              print("JSON vacio o sin features")
+          except Exception as e:
+              print(f"ERROR: {e}")
+          sys.exit(1)
+          PY
+              then
+                exit 0
+              fi
+            else
+              echo "No se pudo descargar $URL"
+            fi
+          done
+          echo "FUNVISIS y su replica fallaron; se usara USGS"
+          exit 1
+
+      - name: Fetch USGS fallback
+        if: steps.funvisis.outcome == 'failure'
+        run: |
+          echo "FUNVISIS fallo, usando USGS como fallback"
+          END=$(date -u +%Y-%m-%d)
+          START=$(date -u -d '3 days ago' +%Y-%m-%d 2>/dev/null || date -u -v-3d +%Y-%m-%d)
+          curl -fsSL --max-time 30 "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=${START}&endtime=${END}&minlatitude=0&maxlatitude=13&minlongitude=-74&maxlongitude=-60&minmagnitude=2&orderby=time&limit=100" -o usgs_raw.json
+          python3 - <<'PY'
+          import json, datetime
+          d = json.load(open('usgs_raw.json'))
+          features = []
+          for f in d.get('features', []):
+              p = f['properties']
+              c = f['geometry']['coordinates']
+              ts = p['time'] / 1000
+              vet = datetime.datetime.utcfromtimestamp(ts) - datetime.timedelta(hours=4)
+              features.append({
+                  'type': 'Sismo',
+                  'geometry': {'type': 'Point', 'coordinates': [c[0], c[1]], 'marcador': 'marker'},
+                  'properties': {
+                      'depth': f'{round(c[2])} km',
+                      'value': str(p.get('mag', 0)),
+                      'addressFormatted': p.get('place', 'N/A'),
+                      'time': vet.strftime('%H:%M'),
+                      'country': 'Venezuela',
+                      'date': vet.strftime('%d-%m-%Y'),
+                      'lat': f'{c[1]:.2f}',
+                      'long': f'{c[0]:.2f}'
+                  }
+              })
+          out = {'type': 'sismos', 'features': features}
+          with open('sismosve.json', 'w', encoding='utf-8') as f:
+              json.dump(out, f, ensure_ascii=False)
+          print(f'USGS fallback: {len(features)} sismos')
+          PY
+
+      - name: Commit
+        run: |
+          git config user.name "GitHub Action"
+          git config user.email "action@github.com"
+          git add sismosve.json
+          git diff --cached --quiet || git commit -m "Update sismos $(date -u +%H:%M)"
+          git push origin main
